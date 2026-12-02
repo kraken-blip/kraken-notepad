@@ -13,6 +13,7 @@ struct Access: Identifiable, Codable {
     var link = ""
     var description: String?
     var groupID: UUID?
+    var additionalServers: [String]?
 }
 
 struct Note: Identifiable, Codable {
@@ -718,12 +719,34 @@ struct NotepadView: View {
                 } else {
                     Image(systemName: access.icon)
                 }
-                Text(access.title).fontWeight(.semibold).lineLimit(2).foregroundStyle(cardColor.color).help(access.title)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(typeLabel(access.icon)).font(.caption).foregroundStyle(.secondary)
+                    Text(access.title).fontWeight(.semibold).lineLimit(1)
+                        .truncationMode(.middle).foregroundStyle(cardColor.color).help(access.title)
+                }
                 Spacer(minLength: 0)
                 iconButton("square.on.square", label: "Скопировать название или адрес", color: Palette.copyIcon) {
                     copy(access.title, label: "Адрес или название", success: "Скопировано")
                 }
                 .scaleEffect(2.0 / 3.0, anchor: .trailing)
+            }
+            if let servers = access.additionalServers, !servers.isEmpty {
+                ScrollView(.vertical) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(Array(servers.enumerated()), id: \.offset) { _, server in
+                            HStack {
+                                Text(server).lineLimit(1).truncationMode(.middle)
+                                    .foregroundStyle(cardColor.color).help(server)
+                                Spacer(minLength: 0)
+                                iconButton("square.on.square", label: "Скопировать адрес", color: Palette.copyIcon) {
+                                    copy(server, label: "Адрес")
+                                }
+                                .scaleEffect(2.0 / 3.0, anchor: .trailing)
+                            }
+                        }
+                    }
+                }
+                .frame(height: min(CGFloat(servers.count) * 30, 58))
             }
             if !access.login.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 credentialRow("Логин", value: access.login) {
@@ -900,33 +923,38 @@ struct NotepadView: View {
         let existing = accesses.contains { $0.id == access.id }
         return VStack(alignment: .leading, spacing: 7) {
             Text(existing ? "Изменить доступ" : "Добавить доступ").fontWeight(.semibold)
-            HStack(spacing: 10) {
-                VStack(spacing: 7) {
-                    TextField("Название", text: field(\.title))
-                    TextField("Логин (необязательно)", text: field(\.login))
-                }
-                VStack(spacing: 7) {
-                    SecureField(existing ? "Новый пароль (необязательно)" : "Пароль", text: $panel.password)
-                    TextField("Ссылка (необязательно)", text: field(\.link))
+            ScrollView {
+                VStack(alignment: .leading, spacing: 7) {
+                    HStack(spacing: 10) {
+                        VStack(spacing: 7) {
+                            TextField("Название или адрес", text: field(\.title))
+                            TextField("Логин (необязательно)", text: field(\.login))
+                        }
+                        VStack(spacing: 7) {
+                            SecureField(existing ? "Новый пароль (необязательно)" : "Пароль", text: $panel.password)
+                            TextField("Ссылка (необязательно)", text: field(\.link))
+                        }
+                    }
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Описание (необязательно)").foregroundStyle(.secondary)
+                        TextEditor(text: Binding(
+                            get: { panel.editing?.description ?? "" },
+                            set: { panel.editing?.description = $0.isEmpty ? nil : $0 }
+                        ))
+                        .scrollContentBackground(.hidden)
+                        .frame(height: 54)
+                        .background(Palette.soft, in: RoundedRectangle(cornerRadius: 5))
+                        .accessibilityLabel("Описание")
+                    }
+                    .font(.caption)
+                    serverEditor(access)
                 }
             }
-            VStack(alignment: .leading, spacing: 3) {
-                Text("Описание (необязательно)").foregroundStyle(.secondary)
-                TextEditor(text: Binding(
-                    get: { panel.editing?.description ?? "" },
-                    set: { panel.editing?.description = $0.isEmpty ? nil : $0 }
-                ))
-                .scrollContentBackground(.hidden)
-                .frame(height: 54)
-                .background(Palette.soft, in: RoundedRectangle(cornerRadius: 5))
-                .accessibilityLabel("Описание")
-            }
-            .font(.caption)
             Spacer(minLength: 0)
             HStack {
-                Picker("Значок", selection: field(\.icon)) {
+                Picker("Тип", selection: field(\.icon)) {
                     ForEach(icons.indices, id: \.self) { index in
-                        Text(iconLabels[index]).tag(icons[index])
+                        Text(typeLabel(icons[index])).tag(icons[index])
                     }
                 }
                 .fixedSize()
@@ -939,13 +967,55 @@ struct NotepadView: View {
         }
     }
 
+    private func typeLabel(_ icon: String) -> String {
+        guard let index = icons.firstIndex(of: icon) else { return "Другое" }
+        return icon == "switch.2" ? "Панель 3x-UI" : iconLabels[index]
+    }
+
+    private func serverEditor(_ access: Access) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            ForEach((access.additionalServers ?? []).indices, id: \.self) { index in
+                HStack {
+                    TextField("Адрес сервера", text: Binding(
+                        get: {
+                            guard let servers = panel.editing?.additionalServers,
+                                  servers.indices.contains(index) else { return "" }
+                            return servers[index]
+                        },
+                        set: { value in
+                            guard var servers = panel.editing?.additionalServers,
+                                  servers.indices.contains(index) else { return }
+                            servers[index] = value
+                            panel.editing?.additionalServers = servers
+                        }
+                    ))
+                    iconButton("minus", label: "Убрать адрес") {
+                        guard var servers = panel.editing?.additionalServers,
+                              servers.indices.contains(index) else { return }
+                        servers.remove(at: index)
+                        panel.editing?.additionalServers = servers
+                    }
+                }
+            }
+            Button {
+                panel.editing?.additionalServers = (panel.editing?.additionalServers ?? []) + [""]
+            } label: {
+                Label("Добавить адрес сервера", systemImage: "plus")
+            }
+        }
+    }
+
     private func field(_ path: WritableKeyPath<Access, String>) -> Binding<String> {
         Binding(get: { panel.editing?[keyPath: path] ?? "" },
                 set: { panel.editing?[keyPath: path] = $0 })
     }
 
     private func save() {
-        guard let access = panel.editing else { return }
+        guard var access = panel.editing else { return }
+        let servers = (access.additionalServers ?? [])
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        access.additionalServers = servers.isEmpty ? nil : servers
         var updated = panel.accesses
         if let index = updated.firstIndex(where: { $0.id == access.id }) { updated[index] = access }
         else { updated.append(access) }
