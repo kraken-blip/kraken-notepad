@@ -14,6 +14,26 @@ struct Access: Identifiable, Codable {
     var description: String?
     var groupID: UUID?
     var additionalServers: [String]?
+
+    var uniqueServers: [String] {
+        var seen = Set([title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()])
+        return (additionalServers ?? [])
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && seen.insert($0.lowercased()).inserted }
+    }
+
+    static func reordered(_ cards: [Access], moving source: UUID, to target: UUID) -> [Access]? {
+        guard source != target, let destination = cards.first(where: { $0.id == target }) else { return nil }
+        let slots = cards.indices.filter { cards[$0].groupID == destination.groupID }
+        var group = slots.map { cards[$0] }
+        guard let from = group.firstIndex(where: { $0.id == source }),
+              let to = group.firstIndex(where: { $0.id == target }) else { return nil }
+        let moved = group.remove(at: from)
+        group.insert(moved, at: to)
+        var updated = cards
+        for (slot, card) in zip(slots, group) { updated[slot] = card }
+        return updated
+    }
 }
 
 struct Note: Identifiable, Codable {
@@ -289,12 +309,53 @@ private struct TileButton: ButtonStyle {
     }
 }
 
+private struct AddressTextField: NSViewRepresentable {
+    let label: String
+    @Binding var text: String
+
+    func makeNSView(context: Context) -> NSTextField {
+        let field = NSTextField(string: text)
+        field.placeholderString = label
+        field.setAccessibilityLabel(label)
+        field.isEditable = true
+        field.isSelectable = true
+        field.isBordered = false
+        field.isBezeled = false
+        field.drawsBackground = false
+        field.focusRingType = .none
+        field.usesSingleLineMode = true
+        field.delegate = context.coordinator
+        return field
+    }
+
+    func updateNSView(_ field: NSTextField, context: Context) {
+        context.coordinator.text = $text
+        if field.stringValue != text { field.stringValue = text }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(text: $text) }
+
+    final class Coordinator: NSObject, NSTextFieldDelegate {
+        var text: Binding<String>
+
+        init(text: Binding<String>) { self.text = text }
+
+        func controlTextDidChange(_ notification: Notification) {
+            if let field = notification.object as? NSTextField {
+                text.wrappedValue = field.stringValue
+            }
+        }
+    }
+}
+
 enum DeletionTarget {
     case access(UUID)
     case note(UUID, name: String)
 }
 
 final class Panel: ObservableObject {
+    @Published var draggedCard: UUID?
+    @Published var dropCard: UUID?
     @Published var selected: UUID?
     @Published var editing: Access?
     @Published var password = ""
@@ -500,6 +561,7 @@ struct NotepadView: View {
             panel.hidePassword()
         }
         .onDisappear {
+            clearCardMove()
             panel.showingPalette = false
             panel.hidePassword()
             panel.cancelPasswordEdit()
@@ -513,7 +575,8 @@ struct NotepadView: View {
         return ScrollViewReader { proxy in
             let cards = HStack(alignment: .top, spacing: cardSpacing) {
                 ForEach(accesses) { access in
-                    card(access)
+                    card(access, stride: cardWidth + cardSpacing)
+                        .padding(.horizontal, 2)
                         .frame(width: cardWidth)
                         .id(access.id)
                 }
@@ -656,6 +719,7 @@ struct NotepadView: View {
         guard panel.selected != id else { return }
         if panel.renaming != nil { finishRename() }
         panel.selected = id
+        clearCardMove()
         panel.showingPalette = false
         panel.hidePassword()
         panel.cancelPasswordEdit()
@@ -711,7 +775,7 @@ struct NotepadView: View {
         panel.renaming = nil
     }
 
-    private func card(_ access: Access) -> some View {
+    private func card(_ access: Access, stride: CGFloat) -> some View {
         VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 5) {
                 if access.icon == "git.branch" {
@@ -721,20 +785,27 @@ struct NotepadView: View {
                 }
                 VStack(alignment: .leading, spacing: 2) {
                     Text(typeLabel(access.icon)).font(.caption).foregroundStyle(.secondary)
+                        .lineLimit(1)
                     Text(access.title).fontWeight(.semibold).lineLimit(1)
-                        .truncationMode(.middle).foregroundStyle(cardColor.color).help(access.title)
+                        .truncationMode(.middle).foregroundStyle(cardColor.color)
                 }
-                Spacer(minLength: 0)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .gesture(cardMoveGesture(access.id, stride: stride))
+                .accessibilityAction(named: Text("Переместить влево")) { moveCard(access.id, by: -1) }
+                .accessibilityAction(named: Text("Переместить вправо")) { moveCard(access.id, by: 1) }
                 iconButton("square.on.square", label: "Скопировать название или адрес", color: Palette.copyIcon) {
                     copy(access.title, label: "Адрес или название", success: "Скопировано")
                 }
                 .scaleEffect(2.0 / 3.0, anchor: .trailing)
             }
-            if let servers = access.additionalServers, !servers.isEmpty {
+            let servers = access.uniqueServers
+            if !servers.isEmpty {
                 ScrollView(.vertical) {
                     VStack(alignment: .leading, spacing: 2) {
                         ForEach(Array(servers.enumerated()), id: \.offset) { _, server in
                             HStack {
+                                Color.clear.frame(width: 15, height: 1).accessibilityHidden(true)
                                 Text(server).lineLimit(1).truncationMode(.middle)
                                     .foregroundStyle(cardColor.color).help(server)
                                 Spacer(minLength: 0)
@@ -790,7 +861,13 @@ struct NotepadView: View {
         .frame(maxWidth: .infinity, alignment: .topLeading)
         .frame(height: cardHeight, alignment: .topLeading)
         .background(Palette.paper, in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Palette.line))
+        .overlay {
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(panel.dropCard == access.id ? Palette.accent : Palette.line,
+                              lineWidth: panel.dropCard == access.id ? 2 : 1)
+                .allowsHitTesting(false)
+        }
+        .opacity(panel.draggedCard == access.id ? 0.72 : 1)
     }
 
     private func credentialRow(_ name: String, value: String, multiline: Bool = false,
@@ -914,7 +991,9 @@ struct NotepadView: View {
     private func startAccessEdit(_ access: Access) {
         panel.hidePassword()
         panel.cancelPasswordEdit()
-        panel.editing = access
+        var draft = access
+        draft.additionalServers = access.uniqueServers
+        panel.editing = draft
         panel.password = ""
         panel.status = ""
     }
@@ -927,7 +1006,10 @@ struct NotepadView: View {
                 VStack(alignment: .leading, spacing: 7) {
                     HStack(spacing: 10) {
                         VStack(spacing: 7) {
-                            TextField("Название или адрес", text: field(\.title))
+                            AddressTextField(label: "Название или адрес", text: field(\.title))
+                                .padding(.horizontal, 6)
+                                .frame(height: 24)
+                                .background(Palette.soft, in: RoundedRectangle(cornerRadius: 5))
                             TextField("Логин (необязательно)", text: field(\.login))
                         }
                         VStack(spacing: 7) {
@@ -967,6 +1049,48 @@ struct NotepadView: View {
         }
     }
 
+    private func cardMoveGesture(_ id: UUID, stride: CGFloat) -> some Gesture {
+        DragGesture(minimumDistance: 8, coordinateSpace: .global)
+            .onChanged { value in
+                guard accesses.count > 1 else { return }
+                panel.draggedCard = id
+                panel.dropCard = cardMoveTarget(id, distance: value.translation.width, stride: stride)
+            }
+            .onEnded { value in
+                defer { clearCardMove() }
+                guard panel.draggedCard == id,
+                      let target = cardMoveTarget(id, distance: value.translation.width, stride: stride) else { return }
+                moveCard(id, to: target)
+            }
+    }
+
+    private func cardMoveTarget(_ id: UUID, distance: CGFloat, stride: CGFloat) -> UUID? {
+        let cards = accesses
+        guard let start = cards.firstIndex(where: { $0.id == id }) else { return nil }
+        let index = min(max(start + Int((distance / stride).rounded()), 0), cards.count - 1)
+        return index == start ? nil : cards[index].id
+    }
+
+    private func clearCardMove() {
+        panel.draggedCard = nil
+        panel.dropCard = nil
+    }
+
+    private func moveCard(_ id: UUID, by step: Int) {
+        let visible = accesses
+        guard let index = visible.firstIndex(where: { $0.id == id }),
+              visible.indices.contains(index + step) else { return }
+        moveCard(id, to: visible[index + step].id)
+    }
+
+    private func moveCard(_ id: UUID, to target: UUID) {
+        guard let updated = Access.reordered(panel.accesses, moving: id, to: target) else { return }
+        do {
+            accessesData = try JSONEncoder().encode(updated)
+            panel.accesses = updated
+        } catch { panel.status = error.localizedDescription }
+    }
+
     private func typeLabel(_ icon: String) -> String {
         guard let index = icons.firstIndex(of: icon) else { return "Другое" }
         return icon == "switch.2" ? "Панель 3x-UI" : iconLabels[index]
@@ -976,7 +1100,7 @@ struct NotepadView: View {
         VStack(alignment: .leading, spacing: 5) {
             ForEach((access.additionalServers ?? []).indices, id: \.self) { index in
                 HStack {
-                    TextField("Адрес сервера", text: Binding(
+                    AddressTextField(label: "Адрес сервера", text: Binding(
                         get: {
                             guard let servers = panel.editing?.additionalServers,
                                   servers.indices.contains(index) else { return "" }
@@ -989,6 +1113,9 @@ struct NotepadView: View {
                             panel.editing?.additionalServers = servers
                         }
                     ))
+                    .padding(.horizontal, 6)
+                    .frame(height: 24)
+                    .background(Palette.soft, in: RoundedRectangle(cornerRadius: 5))
                     iconButton("minus", label: "Убрать адрес") {
                         guard var servers = panel.editing?.additionalServers,
                               servers.indices.contains(index) else { return }
@@ -1012,9 +1139,7 @@ struct NotepadView: View {
 
     private func save() {
         guard var access = panel.editing else { return }
-        let servers = (access.additionalServers ?? [])
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
+        let servers = access.uniqueServers
         access.additionalServers = servers.isEmpty ? nil : servers
         var updated = panel.accesses
         if let index = updated.firstIndex(where: { $0.id == access.id }) { updated[index] = access }
